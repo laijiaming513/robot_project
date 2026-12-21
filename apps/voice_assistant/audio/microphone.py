@@ -20,7 +20,7 @@ async def microphone(device, *, limit=None):
     recorder = await asyncio.create_subprocess_exec(
         "arecord", "-q", "-D", device, "-f", "S16_LE", "-r", "16000",
         "-c", "1", "-t", "raw", *options,
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, limit=128 * 1024,
         start_new_session=True,
     )
     try:

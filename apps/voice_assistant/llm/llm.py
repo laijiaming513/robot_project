@@ -13,7 +13,7 @@ DEFAULT_MODEL = "k1-qwen25-05b-local:latest"
 SENTENCE_END = re.compile(r'[。！？!?]+[”」』）"]*|\.+(?=\s)|\n+')
 
 
-async def reply_sentences(transcript, model, on_complete):
+async def reply_sentences(transcript, model, on_complete, history=()):
     system = (
         "你是中文语音助手。请用简体中文直接回答，尽量只说一句，"
         "方便扬声器朗读。只做日常对话，不声称执行任何硬件操作。"
@@ -22,6 +22,7 @@ async def reply_sentences(transcript, model, on_complete):
         "model": model, "stream": True, "keep_alive": "2m",
         "messages": [
             {"role": "system", "content": system},
+            *history,
             {"role": "user", "content": transcript},
         ],
         "options": {"num_predict": 64, "temperature": 0.2},

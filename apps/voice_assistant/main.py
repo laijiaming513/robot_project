@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextlib import aclosing
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
@@ -14,25 +15,31 @@ from audio.microphone import DEFAULT_MIC, check_recording, microphone, pcm_frame
 from audio.speaker import play_pcm
 from llm.llm import DEFAULT_MODEL, reply_sentences
 from oled import OledDisplay
+from session.archive import DEFAULT_DB, finish_turn, open_archive, record_question
+from session.session_manager import ContinuousControl, Conversation
 from tts.tts import SAMPLE_RATE, synthesize
 
 
 ASR_AUDIO_LIMIT = 60 * 16000 * 2
 ROUND_ERRORS = (OSError, EOFError, ValueError, KeyError, AttributeError, wave.Error,
-                subprocess.SubprocessError)
+                subprocess.SubprocessError, sqlite3.Error)
 
 
 def show_partial(text):
     print(f"实时转写：{text}", flush=True)
 
 
-async def speak_reply(transcript, model, speaker, final_at, display=None):
+async def speak_reply(transcript, model, speaker, final_at, display=None, history=()):
+    completed_reply = ""
+
     def show_reply(reply):
+        nonlocal completed_reply
+        completed_reply = reply
         elapsed = time.monotonic() - final_at
         print(f"模型回复完成（最终转写后 {elapsed:.2f} 秒）：{reply}", flush=True)
 
     async def sentences():
-        async with aclosing(reply_sentences(transcript, model, show_reply)) as reply:
+        async with aclosing(reply_sentences(transcript, model, show_reply, history)) as reply:
             async for sentence in reply:
                 elapsed = time.monotonic() - final_at
                 print(f"分句就绪（最终转写后 {elapsed:.2f} 秒）：{sentence}", flush=True)
@@ -46,12 +53,17 @@ async def speak_reply(transcript, model, speaker, final_at, display=None):
 
     await play_pcm(synthesize(sentences()), SAMPLE_RATE, speaker, show_playback,
                    on_audio=display.playback_audio if display else None)
+    return completed_reply
 
 
-async def answer(transcript, args, display=None):
+async def answer(transcript, args, archive, conversation, display=None):
     final_at = time.monotonic()
     print(f"最终转写：{transcript}", flush=True)
-    await speak_reply(transcript, args.model, args.speaker, final_at, display)
+    turn_id = record_question(archive, conversation.id, transcript)
+    reply = await speak_reply(transcript, args.model, args.speaker, final_at,
+                              display, conversation.messages())
+    finish_turn(archive, turn_id, reply)
+    conversation.turns.append((transcript, reply))
     print("本轮播放结束。", flush=True)
 
 
@@ -137,8 +149,9 @@ async def listen_after_wake(args, detector, display=None):
         await asyncio.gather(greeting, return_exceptions=True)
 
 
-async def run_hardware(args):
+async def run_hardware(args, archive):
     from kws.wake_word import DEFAULT_PORT, WAKE_WORD, HardwareWake
+    from session.follow_up import listen
     from vad.vad import DEFAULT_MODEL as DEFAULT_VAD_MODEL
     from vad.vad import NoSpeech, Silero
 
@@ -146,7 +159,9 @@ async def run_hardware(args):
     if not vad_model.is_file():
         raise ValueError(f"找不到本地 Silero VAD 模型：{vad_model}")
     detector = Silero(vad_model)
-    with HardwareWake(args.wake_port or DEFAULT_PORT) as wake:
+    control = ContinuousControl(args.continuous)
+    with HardwareWake(args.wake_port or DEFAULT_PORT) as wake, control.terminal():
+        control.command("/status")
         display = OledDisplay() if args.oled else None
         try:
             while True:
@@ -156,10 +171,14 @@ async def run_hardware(args):
                 if display:
                     display.state("think")
                 try:
+                    conversation = Conversation()
                     transcript = await listen_after_wake(args, detector, display)
-                    if transcript:
-                        await answer(transcript, args, display)
-                    else:
+                    while transcript:
+                        await answer(transcript, args, archive, conversation, display)
+                        if not control.enabled:
+                            break
+                        transcript = await listen(args.mic, detector, control, show_partial, display)
+                    if transcript == "":
                         print("没有识别到文字，返回待唤醒。", flush=True)
                 except NoSpeech:
                     continue
@@ -184,17 +203,20 @@ def main():
     parser.add_argument("--wake-port", help="硬件模式使用的唤醒串口")
     parser.add_argument("--vad-model", type=Path, help="硬件模式使用的 Silero ONNX 文件")
     parser.add_argument("--oled", action="store_true", help="硬件唤醒模式启用 C 版 OLED 动画")
+    parser.add_argument("--continuous", action="store_true", help="启动时开启连续追问")
+    parser.add_argument("--chat-db", type=Path, default=DEFAULT_DB, help="本地 SQLite 聊天档案路径")
     args = parser.parse_args()
     if args.wake == "hardware" and args.input_wav is not None:
         parser.error("--input-wav 只用于手动单轮测试")
-    if args.oled and args.wake != "hardware":
-        parser.error("--oled 需要 --wake hardware")
+    if (args.oled or args.continuous) and args.wake != "hardware":
+        parser.error("--oled 和 --continuous 需要 --wake hardware")
 
     stage = "录音"
     try:
         if args.wake == "hardware":
             stage = "硬件唤醒"
-            asyncio.run(run_hardware(args))
+            with open_archive(args.chat_db.expanduser()) as archive:
+                asyncio.run(run_hardware(args, archive))
             return 0
         if args.input_wav is None:
             input("按回车开始录音并发送至讯飞云端识别…")
@@ -210,7 +232,8 @@ def main():
         if not transcript:
             raise ValueError("没有识别到文字，请重新录音")
         stage = "LLM / 云端 TTS / 播放"
-        asyncio.run(answer(transcript, args))
+        with open_archive(args.chat_db.expanduser()) as archive:
+            asyncio.run(answer(transcript, args, archive, Conversation()))
     except KeyboardInterrupt:
         print("\n本轮已取消。", file=sys.stderr)
         return 130

@@ -1,4 +1,4 @@
-"""K1 single-turn voice assistant with streaming speech recognition."""
+"""K1 voice assistant with manual or hardware-triggered turns."""
 
 import argparse
 import asyncio
@@ -10,13 +10,23 @@ import time
 import wave
 
 from asr.asr import FRAME_BYTES, recognize
-from audio.microphone import DEFAULT_MIC, check_recording, record_frames, wav_frames
+from audio.microphone import DEFAULT_MIC, check_recording, microphone, pcm_frames, record_frames, wav_frames
 from audio.speaker import play_pcm
 from llm.llm import DEFAULT_MODEL, reply_sentences
+from oled import OledDisplay
 from tts.tts import SAMPLE_RATE, synthesize
 
 
-async def speak_reply(transcript, model, speaker, final_at):
+ASR_AUDIO_LIMIT = 60 * 16000 * 2
+ROUND_ERRORS = (OSError, EOFError, ValueError, KeyError, AttributeError, wave.Error,
+                subprocess.SubprocessError)
+
+
+def show_partial(text):
+    print(f"实时转写：{text}", flush=True)
+
+
+async def speak_reply(transcript, model, speaker, final_at, display=None):
     def show_reply(reply):
         elapsed = time.monotonic() - final_at
         print(f"模型回复完成（最终转写后 {elapsed:.2f} 秒）：{reply}", flush=True)
@@ -31,20 +41,161 @@ async def speak_reply(transcript, model, speaker, final_at):
     def show_playback():
         elapsed = time.monotonic() - final_at
         print(f"收到首段音频，开始播放（最终转写后 {elapsed:.2f} 秒）。", flush=True)
+        if display:
+            display.state("speak")
 
-    await play_pcm(synthesize(sentences()), SAMPLE_RATE, speaker, show_playback)
+    await play_pcm(synthesize(sentences()), SAMPLE_RATE, speaker, show_playback,
+                   on_audio=display.playback_audio if display else None)
+
+
+async def answer(transcript, args, display=None):
+    final_at = time.monotonic()
+    print(f"最终转写：{transcript}", flush=True)
+    await speak_reply(transcript, args.model, args.speaker, final_at, display)
+    print("本轮播放结束。", flush=True)
+
+
+async def play_greeting(capture_ready, speaker, display=None):
+    async def sentence():
+        yield "我在。"
+
+    async def audio():
+        async with aclosing(synthesize(sentence())) as chunks:
+            async for chunk in chunks:
+                await capture_ready.wait()
+                yield chunk
+
+    def show_playback():
+        print("正在播报「我在」…", flush=True)
+        if display:
+            display.state("speak")
+
+    await play_pcm(audio(), SAMPLE_RATE, speaker, show_playback,
+                   on_audio=display.playback_audio if display else None)
+    return time.monotonic()
+
+
+async def wake_frames(device, greeting, capture_ready, detector, display=None):
+    from vad.vad import NoSpeech, SpeechWindow, START_TIMEOUT
+
+    speech = SpeechWindow(detector)
+    remaining = ASR_AUDIO_LIMIT
+    waiting_since = None
+    silence = bytes(FRAME_BYTES)
+    async with microphone(device) as recorder:
+        async for pcm in pcm_frames(recorder, FRAME_BYTES):
+            capture_ready.set()
+            if not greeting.done():
+                yield silence
+                remaining -= len(silence)
+            else:
+                finished_at = greeting.result()
+                now = time.monotonic()
+                if waiting_since is None and now - finished_at >= FRAME_BYTES / 32000:
+                    waiting_since = finished_at
+                    print(f"请说话（{START_TIMEOUT} 秒内未开口则返回待唤醒）…", flush=True)
+                    if display:
+                        display.state("listen")
+                if waiting_since is None:
+                    yield silence
+                    remaining -= len(silence)
+                else:
+                    stopped = speech.finished(pcm)
+                    if not speech.started and now - waiting_since >= START_TIMEOUT:
+                        print("4 秒内没有检测到人声，正在关闭识别。", flush=True)
+                        raise NoSpeech
+                    if display:
+                        display.listening_audio(pcm, speech.voiced > 0)
+                    yield pcm
+                    remaining -= len(pcm)
+                    if stopped:
+                        print("连续 2 秒无人声，录音结束，等待最终转写…", flush=True)
+                        if display:
+                            display.state("think")
+                        return
+            if remaining <= 0:
+                if not speech.started:
+                    raise NoSpeech
+                print("达到 60 秒 ASR 音频上限，等待最终转写…", flush=True)
+                if display:
+                    display.state("think")
+                return
+        raise ValueError(f"录音设备提前结束（arecord 退出码 {await recorder.wait()}）")
+
+
+async def listen_after_wake(args, detector, display=None):
+    capture_ready = asyncio.Event()
+    greeting = asyncio.create_task(play_greeting(capture_ready, args.speaker, display))
+    try:
+        return await recognize(
+            wake_frames(args.mic, greeting, capture_ready, detector, display), show_partial,
+            timeout=80, close_timeout=0.25,
+        )
+    finally:
+        if not greeting.done():
+            greeting.cancel()
+        await asyncio.gather(greeting, return_exceptions=True)
+
+
+async def run_hardware(args):
+    from kws.wake_word import DEFAULT_PORT, WAKE_WORD, HardwareWake
+    from vad.vad import DEFAULT_MODEL as DEFAULT_VAD_MODEL
+    from vad.vad import NoSpeech, Silero
+
+    vad_model = args.vad_model or DEFAULT_VAD_MODEL
+    if not vad_model.is_file():
+        raise ValueError(f"找不到本地 Silero VAD 模型：{vad_model}")
+    detector = Silero(vad_model)
+    with HardwareWake(args.wake_port or DEFAULT_PORT) as wake:
+        display = OledDisplay() if args.oled else None
+        try:
+            while True:
+                print(f"等待硬件唤醒，请说「{WAKE_WORD}」…", flush=True)
+                await wake.wait()
+                print(f"收到硬件唤醒「{WAKE_WORD}」。", flush=True)
+                if display:
+                    display.state("think")
+                try:
+                    transcript = await listen_after_wake(args, detector, display)
+                    if transcript:
+                        await answer(transcript, args, display)
+                    else:
+                        print("没有识别到文字，返回待唤醒。", flush=True)
+                except NoSpeech:
+                    continue
+                except ROUND_ERRORS as exc:
+                    print(f"本轮失败，返回待唤醒：{exc}", file=sys.stderr, flush=True)
+                finally:
+                    if display:
+                        display.state("idle")
+        finally:
+            if display:
+                display.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="K1 单轮语音助手（讯飞云端流式识别与播报）")
+    parser = argparse.ArgumentParser(description="K1 语音助手（回车单轮或硬件唤醒）")
     parser.add_argument("--mic", default=DEFAULT_MIC, help="ALSA 录音设备（默认讯飞 USB）")
     parser.add_argument("--speaker", help="PipeWire 输出节点名（默认跟随系统）")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="本机 Ollama 模型名")
     parser.add_argument("--input-wav", type=Path, help="用已有 16 kHz 单声道 PCM16 WAV 测试")
+    parser.add_argument("--wake", choices=("manual", "hardware"), default="manual",
+                        help="回车启动单轮（默认）或等待硬件唤醒")
+    parser.add_argument("--wake-port", help="硬件模式使用的唤醒串口")
+    parser.add_argument("--vad-model", type=Path, help="硬件模式使用的 Silero ONNX 文件")
+    parser.add_argument("--oled", action="store_true", help="硬件唤醒模式启用 C 版 OLED 动画")
     args = parser.parse_args()
+    if args.wake == "hardware" and args.input_wav is not None:
+        parser.error("--input-wav 只用于手动单轮测试")
+    if args.oled and args.wake != "hardware":
+        parser.error("--oled 需要 --wake hardware")
 
     stage = "录音"
     try:
+        if args.wake == "hardware":
+            stage = "硬件唤醒"
+            asyncio.run(run_hardware(args))
+            return 0
         if args.input_wav is None:
             input("按回车开始录音并发送至讯飞云端识别…")
             frames = record_frames(args.mic, FRAME_BYTES)
@@ -55,22 +206,15 @@ def main():
             print("正在向讯飞云端流式发送 WAV…", flush=True)
 
         stage = "ASR"
-        transcript = asyncio.run(recognize(
-            frames, lambda text: print(f"实时转写：{text}", flush=True),
-        ))
+        transcript = asyncio.run(recognize(frames, show_partial))
         if not transcript:
             raise ValueError("没有识别到文字，请重新录音")
-        final_at = time.monotonic()
-        print(f"最终转写：{transcript}", flush=True)
-
         stage = "LLM / 云端 TTS / 播放"
-        asyncio.run(speak_reply(transcript, args.model, args.speaker, final_at))
-        print("本轮播放结束。", flush=True)
+        asyncio.run(answer(transcript, args))
     except KeyboardInterrupt:
         print("\n本轮已取消。", file=sys.stderr)
         return 130
-    except (OSError, EOFError, ValueError, KeyError, AttributeError, wave.Error,
-            subprocess.SubprocessError) as exc:
+    except ROUND_ERRORS as exc:
         print(f"{stage}失败：{exc}", file=sys.stderr)
         return 1
     return 0

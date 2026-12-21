@@ -1,6 +1,7 @@
 """Manual ALSA capture and fixture input as PCM frames."""
 
 import asyncio
+from contextlib import aclosing, asynccontextmanager
 import os
 import signal
 import sys
@@ -11,15 +12,48 @@ DEFAULT_MIC = "plughw:CARD=XFMDPV0018,DEV=0"
 RECORD_LIMIT = 30
 
 
-async def record_frames(device, frame_bytes):
-    loop = asyncio.get_running_loop()
-    terminal = sys.stdin.fileno()
+@asynccontextmanager
+async def microphone(device, *, limit=None):
+    options = ["-d", str(limit)] if limit is not None else [
+        "--period-time=40000", "--buffer-time=400000",
+    ]
     recorder = await asyncio.create_subprocess_exec(
         "arecord", "-q", "-D", device, "-f", "S16_LE", "-r", "16000",
-        "-c", "1", "-t", "raw", "-d", str(RECORD_LIMIT),
+        "-c", "1", "-t", "raw", *options,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
+    try:
+        yield recorder
+    finally:
+        if recorder.returncode is None:
+            try:
+                recorder.kill()
+            except ProcessLookupError:
+                pass
+            await recorder.communicate()
+
+
+async def pcm_frames(recorder, frame_bytes):
+    while True:
+        try:
+            yield await recorder.stdout.readexactly(frame_bytes)
+        except asyncio.IncompleteReadError as exc:
+            if exc.partial:
+                yield exc.partial
+            return
+
+
+async def record_frames(device, frame_bytes):
+    async with microphone(device, limit=RECORD_LIMIT) as recorder:
+        async with aclosing(terminal_frames(recorder, frame_bytes)) as frames:
+            async for frame in frames:
+                yield frame
+
+
+async def terminal_frames(recorder, frame_bytes):
+    loop = asyncio.get_running_loop()
+    terminal = sys.stdin.fileno()
     stopped_by_user = False
     terminal_closed = False
 
@@ -40,13 +74,7 @@ async def record_frames(device, frame_bytes):
     try:
         loop.add_reader(terminal, stop_on_input)
         print(f"录音中，按回车结束（最长 {RECORD_LIMIT} 秒）…", flush=True)
-        while True:
-            try:
-                frame = await recorder.stdout.readexactly(frame_bytes)
-            except asyncio.IncompleteReadError as exc:
-                if exc.partial:
-                    yield exc.partial
-                break
+        async for frame in pcm_frames(recorder, frame_bytes):
             yield frame
         status = await recorder.wait()
         if terminal_closed:
@@ -57,12 +85,6 @@ async def record_frames(device, frame_bytes):
         print("录音结束，等待最终转写…", flush=True)
     finally:
         loop.remove_reader(terminal)
-        if recorder.returncode is None:
-            try:
-                recorder.kill()
-            except ProcessLookupError:
-                pass
-            await recorder.communicate()
 
 
 async def wav_frames(path, frame_bytes):

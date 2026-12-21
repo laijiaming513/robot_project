@@ -1,0 +1,1 @@
+"""Hardware wake-word events."""

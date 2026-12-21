@@ -5,7 +5,7 @@ from contextlib import aclosing
 import os
 
 
-async def play_pcm(frames, rate, speaker, on_start):
+async def play_pcm(frames, rate, speaker, on_start, *, on_audio=None):
     player = None
     env = os.environ.copy()
     if speaker:
@@ -13,18 +13,19 @@ async def play_pcm(frames, rate, speaker, on_start):
     try:
         async with aclosing(frames):
             async for pcm in frames:
-                if player is None:
+                starting = player is None
+                if starting:
                     player = await asyncio.create_subprocess_exec(
                         "aplay", "-q", "-D", "pipewire", "-t", "raw",
                         "-f", "S16_LE", "-c", "1", "-r", str(rate),
                         stdin=asyncio.subprocess.PIPE, env=env,
                     )
-                    player.stdin.write(pcm)
-                    await player.stdin.drain()
+                player.stdin.write(pcm)
+                if starting:
                     on_start()
-                else:
-                    player.stdin.write(pcm)
-                    await player.stdin.drain()
+                if on_audio is not None:
+                    on_audio(pcm, rate)
+                await player.stdin.drain()
         if player is None:
             raise ValueError("讯飞 TTS 没有返回音频")
         player.stdin.close()

@@ -1,0 +1,12 @@
+[Unit]
+Description=Robot project OLED status and voice animations
+
+[Service]
+Type=simple
+Environment=OLED_BB_NS=1250
+ExecStart=/usr/local/libexec/robot-project-oled --voice --voice-uid 1000
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

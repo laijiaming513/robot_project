@@ -64,7 +64,7 @@ async def send_audio(socket, app_id, frames, ending):
             await asyncio.sleep(max(0, next_send - loop.time()))
             await socket.send(packet(app_id, sequence, 0 if sequence == 1 else 1, pcm))
             sequence += 1
-            next_send = loop.time() + len(pcm) / 32000
+            next_send = max(next_send + len(pcm) / 32000, loop.time())
     if sequence == 1:
         raise ValueError("录音太短，没有采到音频")
     await asyncio.sleep(max(0, next_send - loop.time()))
@@ -108,11 +108,13 @@ async def exchange(socket, app_id, frames, show_partial):
         await asyncio.gather(sender, receiver, return_exceptions=True)
 
 
-async def recognize(frames, show_partial):
+async def recognize(frames, show_partial, *, timeout=48, close_timeout=1):
     app_id, key, secret = credentials(*CREDENTIAL_NAMES)
     try:
-        async with asyncio.timeout(48):
-            async with connect(signed_url(ENDPOINT, key, secret), open_timeout=6, close_timeout=1) as socket:
+        async with asyncio.timeout(timeout):
+            async with connect(
+                signed_url(ENDPOINT, key, secret), open_timeout=6, close_timeout=close_timeout,
+            ) as socket:
                 return await exchange(socket, app_id, frames, show_partial)
     except TimeoutError:
         raise ValueError("讯飞流式识别超时，请检查网络或重试") from None

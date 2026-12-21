@@ -16,6 +16,7 @@ from audio.speaker import play_pcm
 from llm.llm import DEFAULT_MODEL, reply_sentences
 from oled import OledDisplay
 from session.archive import DEFAULT_DB, finish_turn, open_archive, record_question
+from session.memory import apply_command, related_memories
 from session.session_manager import ContinuousControl, Conversation
 from tts.tts import SAMPLE_RATE, synthesize
 
@@ -29,7 +30,8 @@ def show_partial(text):
     print(f"实时转写：{text}", flush=True)
 
 
-async def speak_reply(transcript, model, speaker, final_at, display=None, history=()):
+async def speak_reply(transcript, model, speaker, final_at, display=None, history=(),
+                      memories=(), confirmation=None):
     completed_reply = ""
 
     def show_reply(reply):
@@ -39,7 +41,11 @@ async def speak_reply(transcript, model, speaker, final_at, display=None, histor
         print(f"模型回复完成（最终转写后 {elapsed:.2f} 秒）：{reply}", flush=True)
 
     async def sentences():
-        async with aclosing(reply_sentences(transcript, model, show_reply, history)) as reply:
+        if confirmation is not None:
+            print(f"长期记忆：{confirmation}", flush=True)
+            yield confirmation
+            return
+        async with aclosing(reply_sentences(transcript, model, show_reply, history, memories)) as reply:
             async for sentence in reply:
                 elapsed = time.monotonic() - final_at
                 print(f"分句就绪（最终转写后 {elapsed:.2f} 秒）：{sentence}", flush=True)
@@ -53,17 +59,24 @@ async def speak_reply(transcript, model, speaker, final_at, display=None, histor
 
     await play_pcm(synthesize(sentences()), SAMPLE_RATE, speaker, show_playback,
                    on_audio=display.playback_audio if display else None)
-    return completed_reply
+    return confirmation if confirmation is not None else completed_reply
 
 
 async def answer(transcript, args, archive, conversation, display=None):
     final_at = time.monotonic()
     print(f"最终转写：{transcript}", flush=True)
     turn_id = record_question(archive, conversation.id, transcript)
+    command = apply_command(archive, transcript)
+    confirmation, removed = command if command else (None, False)
+    if removed:
+        conversation.turns.clear()
     reply = await speak_reply(transcript, args.model, args.speaker, final_at,
-                              display, conversation.messages())
+                              display, conversation.messages(),
+                              related_memories(archive, transcript) if not command else (),
+                              confirmation)
     finish_turn(archive, turn_id, reply)
-    conversation.turns.append((transcript, reply))
+    if not command:
+        conversation.turns.append((transcript, reply))
     print("本轮播放结束。", flush=True)
 
 

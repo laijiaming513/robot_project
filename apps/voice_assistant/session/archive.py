@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import sqlite3
 
+from session.memory import init_memory
+
 
 DEFAULT_DB = Path.home() / ".local" / "state" / "robot_project" / "voice_chat.sqlite3"
 
@@ -31,6 +33,7 @@ def open_archive(path):
             )
         """)
         db.execute("CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id, id)")
+        init_memory(db)
         db.commit()
         yield db
     finally:

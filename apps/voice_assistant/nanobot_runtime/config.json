@@ -1,0 +1,59 @@
+{
+  "providers": {
+    "ollama": {
+      "apiBase": "http://127.0.0.1:11434/v1"
+    }
+  },
+  "modelPresets": {
+    "voice-chat": {
+      "provider": "ollama",
+      "model": "k1-qwen25-05b-local:latest",
+      "maxTokens": 1024,
+      "contextWindowTokens": 32768
+    },
+    "voice-dream": {
+      "provider": "ollama",
+      "model": "k1-qwen25-7b-test:latest",
+      "maxTokens": 320,
+      "contextWindowTokens": 4096
+    }
+  },
+  "agents": {
+    "defaults": {
+      "modelPreset": "voice-chat",
+      "maxToolIterations": 8,
+      "langfuseEnabled": false,
+      "disabledSkills": [
+        "clawhub",
+        "github",
+        "image-generation",
+        "memory",
+        "nanobot-document",
+        "skill-creator",
+        "summarize",
+        "tmux",
+        "weather"
+      ],
+      "dream": {
+        "enabled": true,
+        "modelOverride": "voice-dream",
+        "intervalH": 2
+      }
+    }
+  },
+  "tools": {
+    "restrictToWorkspace": true,
+    "exec": {
+      "enable": false
+    },
+    "file": {
+      "enable": false
+    },
+    "web": {
+      "enable": false
+    },
+    "cliApps": {
+      "enable": false
+    }
+  }
+}

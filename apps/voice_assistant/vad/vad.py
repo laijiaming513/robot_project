@@ -51,8 +51,9 @@ class Silero:
 
 
 class SpeechWindow:
-    def __init__(self, detector):
+    def __init__(self, detector, end_silence=END_SILENCE):
         self.detector = detector
+        self.end_silence = end_silence
         self.detector.reset()
         self.started = False
         self.voiced = 0
@@ -69,6 +70,6 @@ class SpeechWindow:
                 self.voiced = 0
                 if self.started:
                     self.silent += WINDOW
-                    if self.silent >= END_SILENCE * SAMPLE_RATE:
+                    if self.silent >= self.end_silence * SAMPLE_RATE:
                         return True
         return False

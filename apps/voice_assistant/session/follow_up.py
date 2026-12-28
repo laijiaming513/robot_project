@@ -46,7 +46,7 @@ async def utterance(recent, frames, speech, display):
             if display:
                 display.state("think")
             if stopped:
-                print("连续 2 秒无人声，追问录音结束。", flush=True)
+                print(f"连续 {speech.end_silence:g} 秒无人声，录音结束。", flush=True)
             else:
                 print("达到 60 秒 ASR 音频上限，追问录音结束。", flush=True)
             return
@@ -80,3 +80,33 @@ async def listen(device, detector, control, show_partial, display):
                 await asyncio.gather(onset, disabled, return_exceptions=True)
             return await recognize(utterance(recent, frames, speech, display), show_partial,
                                    timeout=80, close_timeout=0.25)
+
+
+async def listen_during_motion(device, detector, show_partial, display):
+    deadline = asyncio.get_running_loop().time() + FOLLOW_UP_SECONDS
+    print("运动监听已开启，可直接说「停车」。", flush=True)
+    if display:
+        display.state("listen")
+    from nanobot_runtime.tool_routing import select_robot_tool
+
+    exact_stop = None
+
+    def partial(text):
+        nonlocal exact_stop
+        show_partial(text)
+        if select_robot_tool(text) == ("stop_base", {}):
+            exact_stop = text
+        elif text.strip(" 。！？!?") not in ("", "停", "车"):
+            exact_stop = None
+
+    speech = SpeechWindow(detector, end_silence=0.8)
+    async with microphone(device) as recorder:
+        async with aclosing(pcm_frames(recorder, FRAME_BYTES)) as frames:
+            recent = await speech_start(frames, speech, deadline, display)
+            heard = await recognize(utterance(recent, frames, speech, display), partial,
+                                    timeout=12, close_timeout=0.25)
+    print(f"运动期间最终转写：{heard}", flush=True)
+    if exact_stop and heard.strip(" 。！？!?") in ("", "停", "车"):
+        print(f"最终转写丢字，采用本句完整的实时停车口令：{exact_stop}", flush=True)
+        return exact_stop
+    return heard

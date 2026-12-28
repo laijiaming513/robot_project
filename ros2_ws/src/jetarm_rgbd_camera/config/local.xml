@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Config>
+  <ConfigStandardVersion>1.1</ConfigStandardVersion>
+  <Log>
+    <FileLogLevel>3</FileLogLevel>
+    <ConsoleLogLevel>3</ConsoleLogLevel>
+  </Log>
+  <Device>
+    <EnumerateNetDevice>false</EnumerateNetDevice>
+    <LinuxUVCBackend>V4L2</LinuxUVCBackend>
+    <Gemini330>
+      <LinuxUVCAutoRebootOnFault>false</LinuxUVCAutoRebootOnFault>
+    </Gemini330>
+  </Device>
+</Config>

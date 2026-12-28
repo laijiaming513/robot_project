@@ -13,6 +13,8 @@ from _inference import CREDENTIAL_NAMES, credentials, encode, signed_url
 
 ENDPOINT = "wss://cbm01.cn-huabei-1.xf-yun.com/v1/private/mcd9m97e6"
 SAMPLE_RATE = 24000
+RECEIVE_TIMEOUT = 45
+SEND_TIMEOUT = 8
 AUDIO_FORMAT = {"encoding": "raw", "sample_rate": SAMPLE_RATE, "channels": 1, "bit_depth": 16}
 
 
@@ -29,26 +31,38 @@ def request(app_id, voice, text, sequence, status):
     return json.dumps(frame)
 
 
+async def send_frame(socket, frame):
+    async with asyncio.timeout(SEND_TIMEOUT):
+        await socket.send(frame)
+
+
 async def send_sentences(socket, app_id, voice, first, sentences, ending):
     sequence = 1
-    await socket.send(request(app_id, voice, first, 0, 0))
+    await send_frame(socket, request(app_id, voice, first, 0, 0))
     async for sentence in sentences:
-        await socket.send(request(app_id, voice, sentence, sequence, 1))
+        await send_frame(socket, request(app_id, voice, sentence, sequence, 1))
         sequence += 1
     ending.set()
-    await socket.send(request(app_id, voice, "", sequence, 2))
+    await send_frame(socket, request(app_id, voice, "", sequence, 2))
 
 
-async def receive_message(socket, sender):
+async def receive_message(socket, sender, audio_started):
     if sender.done():
         sender.result()
-        return await socket.recv()
+        return await asyncio.wait_for(socket.recv(), timeout=RECEIVE_TIMEOUT)
     receiver = asyncio.create_task(socket.recv())
     try:
-        await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
+        # Once playback starts, a pause while the model is still writing
+        # is not evidence that the speech service stopped responding.
+        done, _ = await asyncio.wait(
+            (sender, receiver), return_when=asyncio.FIRST_COMPLETED,
+            timeout=None if audio_started else RECEIVE_TIMEOUT,
+        )
+        if not done:
+            raise TimeoutError
         if sender.done():
             sender.result()
-        return await receiver
+        return await asyncio.wait_for(receiver, timeout=RECEIVE_TIMEOUT)
     finally:
         if not receiver.done():
             receiver.cancel()
@@ -61,7 +75,7 @@ async def stream_audio(socket, app_id, voice, first, sentences):
     next_sequence = None
     try:
         while True:
-            message = json.loads(await receive_message(socket, sender))
+            message = json.loads(await receive_message(socket, sender, next_sequence is not None))
             header = message["header"]
             if header["code"] != 0:
                 raise ValueError(f'讯飞 TTS 服务错误码 {int(header["code"])}')
@@ -87,23 +101,21 @@ async def stream_audio(socket, app_id, voice, first, sentences):
 
 
 async def synthesize(sentences):
-    app_id, api_key, secret, voice = credentials(*CREDENTIAL_NAMES, "XFYUN_TTS_VOICE")
     async with aclosing(sentences):
         first = await anext(sentences, None)
         if first is None:
             raise ValueError("没有可合成的回复文字")
+        app_id, api_key, secret, voice = credentials(*CREDENTIAL_NAMES, "XFYUN_TTS_VOICE")
         try:
-            async with asyncio.timeout(45):
-                async with connect(
-                    signed_url(ENDPOINT, api_key, secret), open_timeout=6, close_timeout=1,
-                ) as socket:
-                    async with aclosing(stream_audio(socket, app_id, voice, first, sentences)) as audio:
-                        async for pcm in audio:
-                            yield pcm
+            async with connect(
+                signed_url(ENDPOINT, api_key, secret), open_timeout=6, close_timeout=1,
+            ) as socket:
+                async with aclosing(stream_audio(socket, app_id, voice, first, sentences)) as audio:
+                    async for pcm in audio:
+                        yield pcm
         except TimeoutError:
             raise ValueError("讯飞 TTS 超时，请检查网络或重试") from None
         except WebSocketException as exc:
             status = getattr(exc, "status_code", None)
             detail = f"HTTP {status}" if status is not None else type(exc).__name__
             raise ValueError(f"讯飞 TTS WebSocket 失败（{detail}）") from None
-

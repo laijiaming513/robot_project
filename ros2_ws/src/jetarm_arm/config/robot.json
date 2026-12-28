@@ -1,0 +1,40 @@
+{
+  "joints": {
+    "1": {
+      "name": "base_yaw",
+      "zero": 496,
+      "sign": 1,
+      "units_per_deg": 4.1666667
+    },
+    "2": {
+      "name": "shoulder",
+      "zero": 513,
+      "sign": -1,
+      "units_per_deg": 4.1666667
+    },
+    "3": {
+      "name": "elbow",
+      "zero": 499,
+      "sign": -1,
+      "units_per_deg": 4.1666667
+    },
+    "4": {
+      "name": "wrist_pitch",
+      "zero": 515,
+      "sign": -1,
+      "units_per_deg": 4.1666667
+    },
+    "5": {
+      "name": "wrist_roll",
+      "zero": 498,
+      "sign": 1,
+      "units_per_deg": 4.1666667
+    },
+    "10": {
+      "name": "gripper",
+      "zero": 600,
+      "sign": 1,
+      "units_per_deg": 4.1666667
+    }
+  }
+}

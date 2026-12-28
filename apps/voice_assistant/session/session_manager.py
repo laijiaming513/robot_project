@@ -1,25 +1,9 @@
-"""Short-lived prompt context and terminal controls for hardware wake mode."""
+"""Terminal controls for continuous follow-up."""
 
 import asyncio
-from collections import deque
 from contextlib import contextmanager
 import os
 import sys
-from uuid import uuid4
-
-
-class Conversation:
-    def __init__(self):
-        self.id = uuid4().hex
-        self.turns = deque(maxlen=5)
-
-    def messages(self):
-        return [
-            message
-            for question, answer in self.turns
-            for message in ({"role": "user", "content": question},
-                            {"role": "assistant", "content": answer})
-        ]
 
 
 class ContinuousControl:
@@ -29,14 +13,17 @@ class ContinuousControl:
         if not enabled:
             self.disabled.set()
 
+    def set_enabled(self, enabled):
+        self.enabled = enabled
+        if enabled:
+            self.disabled.clear()
+        else:
+            self.disabled.set()
+
     def command(self, line):
         words = line.split()
         if words in (["/continuous", "on"], ["/continuous", "off"]):
-            self.enabled = words[1] == "on"
-            if self.enabled:
-                self.disabled.clear()
-            else:
-                self.disabled.set()
+            self.set_enabled(words[1] == "on")
         elif words != ["/status"]:
             if words:
                 print("调试命令：/continuous on | /continuous off | /status", flush=True)

@@ -1,10 +1,10 @@
 """Publish voice activity to the optional local OLED process."""
 
-import asyncio
 from collections import deque
 import math
 import os
 import socket
+from threading import Event, Lock, Thread
 import time
 
 
@@ -18,7 +18,6 @@ def audio_level(pcm):
 
 class OledDisplay:
     def __init__(self):
-        self.loop = asyncio.get_running_loop()
         self.address = f"\0robot-project-oled-{os.getuid()}"
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.socket.setblocking(False)
@@ -26,7 +25,10 @@ class OledDisplay:
         self.level = 0
         self.audio = deque()
         self.audio_end = 0.0
-        self.timer = self.loop.call_soon(self.tick)
+        self.lock = Lock()
+        self.stopped = Event()
+        self.worker = Thread(target=self.heartbeat, name="oled-heartbeat", daemon=True)
+        self.worker.start()
 
     def send(self):
         try:
@@ -36,23 +38,28 @@ class OledDisplay:
             pass
 
     def state(self, mode):
-        self.mode = mode
-        self.level = 0
-        self.audio.clear()
-        self.audio_end = 0.0
-        self.send()
+        with self.lock:
+            self.mode = mode
+            self.level = 0
+            self.audio.clear()
+            self.audio_end = 0.0
+            self.send()
 
     def listening_audio(self, pcm, voiced):
-        self.level = audio_level(pcm) if voiced else 0
+        level = audio_level(pcm) if voiced else 0
+        with self.lock:
+            self.level = level
 
     def playback_audio(self, pcm, rate):
-        offset = max(self.audio_end, time.monotonic())
         size = 2 * (rate // 12)
-        for start in range(0, len(pcm), size):
-            block = pcm[start:start + size]
-            self.audio.append((offset, audio_level(block)))
-            offset += len(block) / (2 * rate)
-        self.audio_end = offset
+        blocks = [(len(block), audio_level(block)) for start in range(0, len(pcm), size)
+                  if (block := pcm[start:start + size])]
+        with self.lock:
+            offset = max(self.audio_end, time.monotonic())
+            for length, level in blocks:
+                self.audio.append((offset, level))
+                offset += length / (2 * rate)
+            self.audio_end = offset
 
     def tick(self):
         if self.mode == "speak":
@@ -63,9 +70,15 @@ class OledDisplay:
                 self.level = 0
         if self.mode != "idle":
             self.send()
-        self.timer = self.loop.call_later(1 / 12, self.tick)
+
+
+    def heartbeat(self):
+        while not self.stopped.wait(1 / 12):
+            with self.lock:
+                self.tick()
 
     def close(self):
-        self.timer.cancel()
+        self.stopped.set()
+        self.worker.join()
         self.state("idle")
         self.socket.close()

@@ -1,0 +1,31 @@
+cmake_minimum_required(VERSION 3.16)
+project(jetarm_rgbd_camera)
+
+find_package(ament_cmake REQUIRED)
+find_package(ament_index_cpp REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
+
+set(ORBBEC_INCLUDE_DIR "" CACHE PATH "Directory containing libobsensor headers")
+set(ORBBEC_GENERATED_DIR "" CACHE PATH "Directory containing the SDK generated Export.h")
+set(ORBBEC_LIBRARY "" CACHE FILEPATH "Path to the validated K1 Orbbec SDK shared library")
+if(NOT EXISTS "${ORBBEC_INCLUDE_DIR}/libobsensor/ObSensor.hpp" OR
+   NOT EXISTS "${ORBBEC_GENERATED_DIR}/Export.h" OR NOT EXISTS "${ORBBEC_LIBRARY}")
+  message(FATAL_ERROR "Set ORBBEC_INCLUDE_DIR, ORBBEC_GENERATED_DIR and ORBBEC_LIBRARY to the validated SDK")
+endif()
+
+get_filename_component(orbbec_library_dir "${ORBBEC_LIBRARY}" DIRECTORY)
+add_executable(rgbd_camera src/rgbd_camera.cpp)
+target_compile_features(rgbd_camera PRIVATE cxx_std_17)
+target_compile_options(rgbd_camera PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(rgbd_camera SYSTEM PRIVATE "${ORBBEC_INCLUDE_DIR}" "${ORBBEC_GENERATED_DIR}")
+target_link_libraries(rgbd_camera "${ORBBEC_LIBRARY}")
+ament_target_dependencies(rgbd_camera ament_index_cpp rclcpp sensor_msgs geometry_msgs tf2 tf2_ros)
+set_target_properties(rgbd_camera PROPERTIES INSTALL_RPATH "${orbbec_library_dir}")
+
+install(TARGETS rgbd_camera DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
+ament_package()

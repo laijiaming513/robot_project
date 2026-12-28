@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>思岚 C1 雷达 · 滤波对比</title>
+<style>
+:root{color:#16323d;background:#edf2f5;font:16px/1.5 system-ui,sans-serif}
+main{max-width:1380px;margin:20px auto;padding:0 16px}
+h1{font-size:28px;margin:0}header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#state,small{color:#405b6a}#state{margin:4px 0 12px}
+#panels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+article{min-width:0;background:white;border:1px solid #cbdce5;border-radius:12px;overflow:hidden}
+h2{font-size:18px;margin:12px 18px 0}h2 code{font-size:14px;color:#486471}
+canvas{display:block;width:100%;height:auto}
+button,select{font:inherit;border:1px solid #a9c0cb;border-radius:7px;background:white;padding:4px 9px;color:inherit}
+small{display:block;margin-top:10px}.red{color:#a6382a}.blue{color:#08748b}.purple{color:#6945a1}
+@media(max-width:670px){#panels{grid-template-columns:1fr}}
+</style>
+<main>
+<header>
+  <div><h1>思岚 C1 雷达 · 滤波对比</h1><p id="state">等待扫描…</p></div>
+  <div><label>显示范围 ± <select id="extent"><option>0.25</option><option>0.5</option><option selected>1</option><option>2</option><option>4</option><option>8</option></select> m</label> <a href="/mapping">实时地图</a> <button id="pause" type="button">暂停</button></div>
+</header>
+<div id="panels">
+  <article><h2>过滤前 <code>/scan</code></h2><canvas id="raw" width="650" height="570" aria-label="原始点云，红色标出被过滤的点"></canvas></article>
+  <article><h2>过滤后 <code>/scan_filtered</code></h2><canvas id="filtered" width="650" height="570" aria-label="过滤后保留下来的点云"></canvas></article>
+</div>
+<small><span class="blue">蓝点：保留的回波</span>　<span class="red">红点：过滤掉的回波</span>　橙框：30 × 25 cm 车体轮廓　<span class="purple">紫框：车尾 11 × 3 cm 喇叭滤波区</span>　橙点：雷达原点</small>
+<small id="hover">两张图以同一帧扫描时间对齐。</small>
+<script>
+const select = document.querySelector("#extent");
+const state = document.querySelector("#state");
+const hover = document.querySelector("#hover");
+const panels = [document.querySelector("#raw"), document.querySelector("#filtered")];
+const cx = 325, cy = 285, radius = 230;
+let latest = null, paused = false;
+
+function scale() { return radius / Number(select.value); }
+
+function render(canvas, filtered) {
+    const c = canvas.getContext("2d"), limit = Number(select.value), s = scale();
+    function text(value, x, y) {
+        c.fillStyle = "#335264"; c.font = "16px system-ui"; c.textAlign = "center"; c.fillText(value, x, y);
+    }
+    function line(x1, y1, x2, y2, color) {
+        c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.strokeStyle = color; c.stroke();
+    }
+    c.clearRect(0, 0, 650, 570);
+    for (let i = -4; i <= 4; i++) {
+        const v = i * radius / 4;
+        line(cx+v, cy-radius, cx+v, cy+radius, i === 0 ? "#8ca9b8" : "#e0e9ee");
+        line(cx-radius, cy+v, cx+radius, cy+v, i === 0 ? "#8ca9b8" : "#e0e9ee");
+        if (i > 0 && i < 4) text((i*limit/4).toFixed(2) + " m", cx-radius+26, cy-v-5);
+    }
+    text("前 +X", cx, 36); text("后 −X", cx, 545); text("左 +Y", 54, cy); text("右 −Y", 595, cy);
+    if (!latest?.connected) return;
+    const {half_length: h, half_width: w, rear_speaker_depth: depth, rear_speaker_half_width: rearWidth} = latest;
+    c.fillStyle = "#efac4b20";
+    c.fillRect(cx-w*s, cy-h*s, 2*w*s, 2*h*s);
+    c.strokeStyle = "#cd7c25"; c.lineWidth = 2;
+    c.strokeRect(cx-w*s, cy-h*s, 2*w*s, 2*h*s);
+    c.fillStyle = "#8453bc24";
+    c.fillRect(cx-rearWidth*s, cy+h*s, 2*rearWidth*s, depth*s);
+    c.strokeStyle = "#6945a1";
+    c.strokeRect(cx-rearWidth*s, cy+h*s, 2*rearWidth*s, depth*s);
+    c.lineWidth = 1;
+    if (filtered && !latest.paired) {
+        text("等待同一帧的过滤点云", cx, cy-110);
+    } else {
+        for (const [x, y, removed] of latest.points) {
+            if ((filtered && removed) || Math.abs(x) > limit || Math.abs(y) > limit) continue;
+            c.fillStyle = removed ? "#c94e3e" : "#087c95";
+            const size = removed ? 4.5 : 3.2;
+            c.fillRect(cx-y*s-size/2, cy-x*s-size/2, size, size);
+        }
+    }
+    c.beginPath(); c.arc(cx-latest.xyz[1]*s, cy-latest.xyz[0]*s, 3, 0, Math.PI*2);
+    c.fillStyle = "#c47a22"; c.fill();
+}
+
+function draw() { panels.forEach((canvas, i) => render(canvas, i === 1)); }
+
+async function refresh() {
+    if (!paused) {
+        try {
+            const response = await fetch("/scan.json", {signal: AbortSignal.timeout(1500)});
+            latest = await response.json();
+            if (!latest.connected) state.textContent = "等待有效扫描和 TF";
+            else if (latest.paired) state.textContent =
+                "同帧对比 · " + latest.hz.toFixed(1) + " Hz · 原始 " + latest.points.length +
+                " 点 · 去除 " + latest.removed + " 点（喇叭区 " + latest.rear_speaker_removed +
+                "） · 保留 " + (latest.points.length - latest.removed) + " 点";
+            else state.textContent = "/scan " + latest.hz.toFixed(1) + " Hz · 等待 /scan_filtered";
+        } catch (error) {
+            latest = null;
+            state.textContent = "实时连接已断开";
+        }
+        draw();
+    }
+    setTimeout(refresh, 100);
+}
+
+panels.forEach((canvas, i) => {
+    canvas.addEventListener("mousemove", event => {
+        if (!latest?.connected || (i === 1 && !latest.paired)) return;
+        const b = canvas.getBoundingClientRect(), px = (event.clientX-b.left)*650/b.width;
+        const py = (event.clientY-b.top)*570/b.height, s = scale();
+        let best = null, distance = 15**2;
+        for (const p of latest.points) {
+            const [x, y, removed] = p;
+            if (i === 1 && removed) continue;
+            const d = (cx-y*s-px)**2 + (cy-x*s-py)**2;
+            if (d < distance) {best = p; distance = d;}
+        }
+        hover.textContent = best ?
+            "车体坐标 X " + best[0].toFixed(3) + " m，Y " + best[1].toFixed(3) + " m · " +
+            (best[2] ? "已过滤" : "已保留") : "两张图以同一帧扫描时间对齐。";
+    });
+    canvas.addEventListener("mouseleave", () => hover.textContent = "两张图以同一帧扫描时间对齐。");
+});
+select.addEventListener("change", draw);
+document.querySelector("#pause").onclick = event => {
+    paused = !paused;
+    event.target.textContent = paused ? "继续" : "暂停";
+    if (paused) state.textContent += " · 已暂停";
+};
+draw();
+refresh();
+</script>
+</main>
+</html>

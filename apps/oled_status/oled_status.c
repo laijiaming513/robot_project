@@ -697,14 +697,18 @@ static void voice_read(struct voice_display *voice, double now)
                 voice->entered = now;
                 voice->smooth = 0;
             }
+            if (mode == PANEL && voice->mode != PANEL)
+                puts("display_idle_reason=command");
             voice->mode = (enum voice_mode)mode;
             voice->level = level;
             voice->updated = now;
             break;
         }
     }
-    if (voice->mode != PANEL && now - voice->updated >= 3.0)
+    if (voice->mode != PANEL && now - voice->updated >= 3.0) {
+        puts("display_idle_reason=heartbeat_timeout");
         voice->mode = PANEL;
+    }
 }
 
 static double monotonic(void)

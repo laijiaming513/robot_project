@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>思岚 C1 · 实时地图</title>
+<style>
+:root{color:#172d38;background:#edf2f5;font:16px/1.5 system-ui,sans-serif}
+main{max-width:1140px;margin:20px auto;padding:0 16px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:28px;margin:0}a{color:#075576}p{margin:6px 0 12px}
+.map-view{position:relative}
+#scale{position:absolute;bottom:12px;left:12px;padding:4px 10px 7px;background:#fffffff0;border-radius:6px;
+    font-size:13px;font-weight:600;text-align:center;pointer-events:none}
+#scale-bar{display:block;height:7px;box-sizing:border-box;border:2px solid currentColor;border-top:0}
+canvas{display:block;width:100%;height:auto;background:#c3cdd3;border-radius:10px}
+canvas.panning{cursor:grabbing}
+.legend{display:flex;flex-wrap:wrap;gap:4px 20px;font-size:14px}
+i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
+.workspace{display:grid;grid-template-columns:242px minmax(0,1fr);gap:16px;margin-top:12px;align-items:start}
+.map-content{min-width:0}
+.map-tools{display:grid;gap:8px;padding:14px;background:#f9fbfc;border:1px solid #cad7de;border-radius:10px;font-size:14px}
+.map-tools p{margin:0;overflow-wrap:anywhere}
+.map-tools form,.modes{display:grid;gap:6px}
+.modes{grid-template-columns:1fr 1fr}
+.map-tools button,.map-tools select,.map-tools input{font:inherit;width:100%;min-width:0;box-sizing:border-box;padding:6px 8px;border:1px solid #b7c7cf;border-radius:6px;background:white;color:#172d38}
+.map-tools button[aria-pressed=true]{background:#075576;border-color:#075576;color:white}
+.map-tools button:disabled{opacity:.5}
+#map-preview{max-width:100%;max-height:130px;margin:auto;object-fit:contain}
+#map-feedback{color:#075576}
+#map-details{color:#405865}
+canvas.picking{cursor:crosshair}
+@media (max-width:720px){.workspace{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>思岚 C1 · 实时地图</h1><a href="/">滤波对比</a></header>
+<div class="workspace">
+<aside class="map-tools" aria-label="地图管理">
+    <div class="modes">
+        <button id="mode-mapping" type="button" aria-pressed="false">建图</button>
+        <button id="mode-navigation" type="button" aria-pressed="false">导航</button>
+    </div>
+    <p id="map-session" role="status">等待 K1 地图管理服务…</p>
+    <label for="saved-map">已保存的地图</label>
+    <select id="saved-map"></select>
+    <img id="map-preview" alt="所选地图的缩略图" hidden>
+    <small id="map-details"></small>
+    <button id="load-map" type="button">加载地图</button>
+    <form id="save-map">
+        <label for="map-name">地图名称</label>
+        <input id="map-name" placeholder="例如实验室一楼" maxlength="48" required>
+        <button type="submit">保存地图</button>
+    </form>
+    <button id="pose-draw" type="button" aria-pressed="false">设置初始位姿</button>
+    <button id="pose-last" type="button">使用上次停车位姿</button>
+    <button id="pose-confirm" type="button">确认定位</button>
+    <p id="map-feedback" role="status"></p>
+</aside>
+<section class="map-content" aria-label="实时地图">
+<p id="state" role="status">等待建图数据…</p>
+<div class="map-view">
+<canvas id="map" width="1120" height="680" aria-label="实时栅格地图、雷达点、车身轮廓和车头方向"></canvas>
+<div id="scale" hidden><span id="scale-label"></span><span id="scale-bar"></span></div>
+</div>
+<p class="legend">
+<span><i style="background:#273944"></i>障碍</span>
+<span><i style="background:#f6f8f8"></i>空地</span>
+<span><i style="background:#a5b3be"></i>未知</span>
+<span><i style="background:#087d91"></i>雷达点</span>
+<span><i style="background:#df5b2a"></i>车身轮廓和车头方向</span>
+</p>
+</section>
+</div>
+</main>
+<script>
+const canvas = document.querySelector("#map");
+const context = canvas.getContext("2d");
+const state = document.querySelector("#state");
+const scaleBox = document.querySelector("#scale");
+const scaleBar = document.querySelector("#scale-bar");
+const scaleLabel = document.querySelector("#scale-label");
+const image = document.createElement("canvas");
+let grid = null;
+let snapshot = null;
+let inFlight = false;
+const gridDelayMs = 3000;
+let gridPose = null;
+let waitingSince = null;
+let view = null;
+let pan = null;
+
+const mapSelect = document.querySelector("#saved-map");
+const preview = document.querySelector("#map-preview");
+const details = document.querySelector("#map-details");
+const sessionLabel = document.querySelector("#map-session");
+const feedback = document.querySelector("#map-feedback");
+const modeMapping = document.querySelector("#mode-mapping");
+const modeNavigation = document.querySelector("#mode-navigation");
+const loadMap = document.querySelector("#load-map");
+const saveMap = document.querySelector("#save-map");
+const mapName = document.querySelector("#map-name");
+const poseDraw = document.querySelector("#pose-draw");
+const poseLast = document.querySelector("#pose-last");
+const poseConfirm = document.querySelector("#pose-confirm");
+let maps = [];
+let session = null;
+let pending = false;
+let picking = false;
+let poseDraft = null;
+let poseDrag = null;
+
+const phaseLabels = {
+    idle: "选择地图或开始建图", mapping: "正在建图", switching: "正在切换地图",
+    waiting_pose: "等待设置初始位姿", localizing: "定位中",
+    parking_pose: "正在用停车位姿自动定位", global_pose: "正在尝试全局定位",
+    manual_pose: "自动定位未确认，请手动设置初始位置和朝向",
+    tracking: "定位已收敛，请检查雷达对齐", uncertain: "定位未确认，请重新设置初始位姿",
+    error: "地图服务异常",
+};
+
+function chosenMap() {
+    return maps.find(item => item.id === mapSelect.value);
+}
+
+function updateControls() {
+    const busy = pending || session?.busy || !session?.available;
+    const navigating = session?.mode === "navigation";
+    const mapping = session?.mode === "mapping";
+    modeMapping.setAttribute("aria-pressed", Boolean(mapping));
+    modeNavigation.setAttribute("aria-pressed", Boolean(navigating));
+    modeMapping.disabled = busy || mapping;
+    modeNavigation.disabled = busy || !(chosenMap() || session?.last_saved_id) || (navigating && session.map.id === mapSelect.value);
+    loadMap.disabled = busy || !chosenMap() || (navigating && session.map.id === mapSelect.value);
+    mapSelect.disabled = busy || !maps.length;
+    saveMap.querySelector("button").disabled = busy || !mapping || !grid;
+    mapName.disabled = busy || !mapping;
+    poseDraw.disabled = busy || !navigating || !grid;
+    poseLast.disabled = busy || !navigating || !grid || !session.map.last_pose;
+    poseConfirm.disabled = busy || !navigating || !poseDraft || Boolean(poseDrag);
+    poseDraw.setAttribute("aria-pressed", picking);
+    sessionLabel.textContent = !session?.available ? "K1 地图管理服务未连接" :
+        [navigating ? "导航 · 仅定位和手柄" : "",
+            session.map ? session.map.name + " v" + session.map.version : "",
+            session.message || phaseLabels[session.phase]].filter(Boolean).join(" · ");
+}
+
+function showSelectedMap() {
+    const selected = chosenMap();
+    preview.hidden = !selected;
+    if (selected) {
+        preview.src = "/api/maps/preview?id=" + encodeURIComponent(selected.id);
+        details.textContent = "v" + selected.version + " · " + new Date(selected.created_at).toLocaleString();
+    } else {
+        preview.removeAttribute("src");
+        details.textContent = "";
+    }
+    updateControls();
+}
+
+async function reloadMaps(preferred) {
+    const response = await fetch("/api/maps", {signal: AbortSignal.timeout(3500)});
+    const answer = await response.json();
+    if (!response.ok) throw new Error(answer.error || "无法读取地图列表");
+    const selected = preferred || mapSelect.value || answer.state.map?.id;
+    maps = answer.maps;
+    mapSelect.replaceChildren(...maps.map(item => new Option(item.name + " v" + item.version, item.id)));
+    if (!maps.length) mapSelect.add(new Option("暂无已保存的地图", ""));
+    if (maps.some(item => item.id === selected)) mapSelect.value = selected;
+    showSelectedMap();
+}
+
+function resetDraft() {
+    picking = false;
+    poseDraft = null;
+    poseDrag = null;
+    canvas.classList.remove("picking");
+}
+
+async function mapAction(action, busyText, done) {
+    if (pending || !session?.available) return;
+    pending = true;
+    feedback.textContent = busyText;
+    updateControls();
+    try {
+        const response = await fetch("/api/maps", {method: "POST", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify(action), signal: AbortSignal.timeout(98000)});
+        const answer = await response.json();
+        if (!response.ok) throw new Error(answer.error || "操作失败");
+        await done(answer);
+    } catch (error) {
+        feedback.textContent = error.message || "地图操作失败";
+    } finally {
+        pending = false;
+        updateControls();
+    }
+}
+
+function switchMode(mode, useSelectedMap = false) {
+    const id = mode === "navigation"
+        ? ((!useSelectedMap && session?.mode === "mapping" && session.last_saved_id) || chosenMap()?.id)
+        : undefined;
+    if (mode === "navigation" && !id) return;
+    return mapAction({action: "switch", mode, id}, "正在切换地图…", async answer => {
+        resetDraft();
+        feedback.textContent = mode === "mapping" ? "已开始空白建图。" :
+            answer.state.phase === "tracking" ? "地图已加载，自动定位成功。" :
+                "自动定位未确认，请手动设置初始位置和朝向。";
+        if (answer.backup) feedback.textContent += " 上一张地图已备份。";
+        await reloadMaps(answer.state.map?.id);
+    });
+}
+
+function canvasToMap(event) {
+    const rect = canvas.getBoundingClientRect();
+    const v = view ?? fitGrid();
+    return [
+        v.x + ((event.clientX - rect.left) * canvas.width / rect.width - canvas.width / 2) / v.scale,
+        v.y - ((event.clientY - rect.top) * canvas.height / rect.height - canvas.height / 2) / v.scale,
+    ];
+}
+
+mapSelect.addEventListener("change", showSelectedMap);
+modeMapping.addEventListener("click", () => switchMode("mapping"));
+modeNavigation.addEventListener("click", () => switchMode("navigation"));
+loadMap.addEventListener("click", () => switchMode("navigation", true));
+saveMap.addEventListener("submit", event => {
+    event.preventDefault();
+    mapAction({action: "save", name: mapName.value}, "正在保存栅格和位姿图…", async answer => {
+        feedback.textContent = "已保存 " + answer.map.name + " v" + answer.map.version;
+        await reloadMaps(answer.map.id);
+    });
+});
+poseDraw.addEventListener("click", () => {
+    const enable = !picking;
+    resetDraft();
+    picking = enable;
+    canvas.classList.toggle("picking", enable);
+    feedback.textContent = enable ? "按住左键指定车身中心，拖出车头方向后松开。" : "";
+    updateControls();
+    render();
+});
+poseLast.addEventListener("click", () => {
+    resetDraft();
+    poseDraft = session.map.last_pose.slice();
+    feedback.textContent = "请确认小车仍在上次停车的位置和朝向。";
+    updateControls();
+    render();
+});
+poseConfirm.addEventListener("click", () => {
+    const [x, y, yaw] = poseDraft;
+    mapAction({action: "initialize", generation: session.generation, x, y, yaw},
+        "正在发送初始位姿…", async () => {
+            resetDraft();
+            feedback.textContent = "初始位姿已发送，请核对雷达点与墙面的对齐。";
+        });
+});
+
+canvas.addEventListener("pointerdown", event => {
+    if (!picking || event.button !== 0 || !grid || session?.busy || pending) return;
+    event.preventDefault();
+    poseDraft = [...canvasToMap(event), 0];
+    poseDrag = {id: event.pointerId, startX: event.clientX, startY: event.clientY};
+    canvas.setPointerCapture(event.pointerId);
+    updateControls();
+    render();
+});
+canvas.addEventListener("pointermove", event => {
+    if (poseDrag?.id !== event.pointerId || !grid) return;
+    const [x, y] = canvasToMap(event);
+    poseDraft[2] = Math.atan2(y - poseDraft[1], x - poseDraft[0]);
+    render();
+});
+canvas.addEventListener("pointerup", event => {
+    if (poseDrag?.id !== event.pointerId) return;
+    if (Math.hypot(event.clientX - poseDrag.startX, event.clientY - poseDrag.startY) < 6 ||
+        session?.mode !== "navigation" || !grid) {
+        poseDraft = null;
+        feedback.textContent = "请拖出一段箭头来指定车头方向。";
+    } else {
+        const [x, y] = canvasToMap(event);
+        poseDraft[2] = Math.atan2(y - poseDraft[1], x - poseDraft[0]);
+        picking = false;
+        canvas.classList.remove("picking");
+        feedback.textContent = "核对蓝色箭头，确认后发送给 AMCL。";
+    }
+    poseDrag = null;
+    updateControls();
+    render();
+});
+function cancelPoseDrag(event) {
+    if (poseDrag?.id !== event.pointerId) return;
+    resetDraft();
+    updateControls();
+    render();
+}
+canvas.addEventListener("pointercancel", cancelPoseDrag);
+canvas.addEventListener("lostpointercapture", cancelPoseDrag);
+
+updateControls();
+
+function updateGrid(next) {
+    image.width = next.width;
+    image.height = next.height;
+    const ctx = image.getContext("2d");
+    const pixels = ctx.createImageData(next.width, next.height);
+    const cells = atob(next.cells);
+    for (let i = 0; i < cells.length; i++) {
+        const value = cells.charCodeAt(i);
+        const offset = 4 * i;
+        if (value === 255) {
+            pixels.data.set([165, 179, 190, 255], offset);
+        } else {
+            pixels.data[offset] = 246 - 2.07 * value;
+            pixels.data[offset + 1] = 248 - 1.91 * value;
+            pixels.data[offset + 2] = 248 - 1.8 * value;
+            pixels.data[offset + 3] = 255;
+        }
+    }
+    ctx.putImageData(pixels, 0, 0);
+    grid = next;
+}
+
+function fitGrid() {
+    const [ox, oy, yaw] = grid.origin;
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    const dx = grid.width * grid.resolution, dy = grid.height * grid.resolution;
+    function world(x, y) { return [ox + c*x - s*y, oy + s*x + c*y]; }
+    const corners = [world(0, 0), world(dx, 0), world(0, dy), world(dx, dy)];
+    const xs = corners.map(point => point[0]), ys = corners.map(point => point[1]);
+    const left = Math.min(...xs), top = Math.max(...ys);
+    const width = Math.max(...xs) - left, height = top - Math.min(...ys);
+    const scale = Math.min((canvas.width-48)/width, (canvas.height-48)/height);
+    return {x: left + width/2, y: top - height/2, scale};
+}
+
+canvas.addEventListener("pointerdown", event => {
+    if (event.pointerType !== "mouse" || event.button !== 1) return;
+    event.preventDefault();
+    if (!grid) return;
+    canvas.setPointerCapture(event.pointerId);
+    pan = {id: event.pointerId, x: event.clientX, y: event.clientY};
+    canvas.classList.add("panning");
+});
+
+function stopPan(event) {
+    if (pan?.id !== event.pointerId) return;
+    pan = null;
+    canvas.classList.remove("panning");
+    if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+}
+
+canvas.addEventListener("pointermove", event => {
+    if (pan?.id !== event.pointerId) return;
+    if (!(event.buttons & 4)) return stopPan(event);
+    const rect = canvas.getBoundingClientRect();
+    const current = view ?? fitGrid();
+    const dx = (event.clientX - pan.x) * canvas.width / rect.width;
+    const dy = (event.clientY - pan.y) * canvas.height / rect.height;
+    view = {x: current.x - dx/current.scale, y: current.y + dy/current.scale, scale: current.scale};
+    pan.x = event.clientX;
+    pan.y = event.clientY;
+    render();
+});
+canvas.addEventListener("pointerup", stopPan);
+canvas.addEventListener("pointercancel", stopPan);
+canvas.addEventListener("lostpointercapture", stopPan);
+
+canvas.addEventListener("wheel", event => {
+    event.preventDefault();
+    if (!grid || !event.deltaY) return;
+    const rect = canvas.getBoundingClientRect();
+    const px = (event.clientX - rect.left) * canvas.width / rect.width - canvas.width/2;
+    const py = (event.clientY - rect.top) * canvas.height / rect.height - canvas.height/2;
+    const fit = fitGrid();
+    const current = view ?? fit;
+    const factor = event.deltaY > 0 ? 1.2 : 1/1.2;
+    const scale = Math.max(fit.scale/4, Math.min(fit.scale*16, current.scale*factor));
+    // Keep the world point beneath the pointer fixed, even when the grid grows.
+    const shift = 1/current.scale - 1/scale;
+    view = {x: current.x + px*shift, y: current.y - py*shift, scale};
+    render();
+}, {passive: false});
+
+function drawGridLines(scale, width, height) {
+    // Draw in the same rotated, metre-based coordinate system as the grid image.
+    context.beginPath();
+    for (let i = 0; i <= grid.width; i++) {
+        const x = i * grid.resolution;
+        context.moveTo(x, 0);
+        context.lineTo(x, height);
+    }
+    for (let i = 0; i <= grid.height; i++) {
+        const y = i * grid.resolution;
+        context.moveTo(0, y);
+        context.lineTo(width, y);
+    }
+    context.lineWidth = 1 / scale;
+    context.strokeStyle = "rgba(23, 45, 56, 0.22)";
+    context.stroke();
+}
+
+function updateScaleBar(pixelsPerMeter, displayWidth) {
+    const limit = Math.min(160, displayWidth * 0.4) / pixelsPerMeter;
+    const unit = 10 ** Math.floor(Math.log10(limit));
+    const meters = [5, 2, 1].find(step => step * unit <= limit) * unit;
+    const label = meters < 1 ? Math.round(meters * 100) + " cm" : meters + " m";
+    const width = (meters * pixelsPerMeter).toFixed(2) + "px";
+    if (scaleBar.style.width !== width) scaleBar.style.width = width;
+    if (scaleLabel.textContent !== label) scaleLabel.textContent = label;
+    scaleBox.hidden = false;
+}
+
+function drawFootprint(scale) {
+    // Match the base_link footprint used by scan_geometry.py, in metres.
+    const halfLength = 0.15, halfWidth = 0.125;
+    const speakerHalfWidth = 0.055, speakerDepth = 0.03;
+    const rear = -halfLength - speakerDepth;
+    context.save();
+    context.scale(scale, scale);
+    context.beginPath();
+    context.moveTo(halfLength, -halfWidth);
+    context.lineTo(halfLength, halfWidth);
+    context.lineTo(-halfLength, halfWidth);
+    context.lineTo(-halfLength, speakerHalfWidth);
+    context.lineTo(rear, speakerHalfWidth);
+    context.lineTo(rear, -speakerHalfWidth);
+    context.lineTo(-halfLength, -speakerHalfWidth);
+    context.lineTo(-halfLength, -halfWidth);
+    context.closePath();
+    context.lineJoin = "round";
+    context.strokeStyle = "#fff";
+    context.lineWidth = 3.5 / scale;
+    context.stroke();
+    context.strokeStyle = "#df5b2a";
+    context.lineWidth = 1.5 / scale;
+    context.stroke();
+    context.restore();
+}
+
+function render() {
+    const w = canvas.width, h = canvas.height;
+    context.clearRect(0, 0, w, h);
+    if (!grid) return;
+    const [ox, oy, yaw] = grid.origin;
+    const dx = grid.width * grid.resolution, dy = grid.height * grid.resolution;
+    const {x: centerX, y: centerY, scale} = view ?? fitGrid();
+    function screen(x, y) {
+        return [w/2 + (x-centerX)*scale, h/2 + (centerY-y)*scale];
+    }
+
+    context.save();
+    context.translate(...screen(ox, oy));
+    context.scale(scale, -scale);
+    context.rotate(yaw);
+    context.imageSmoothingEnabled = false;
+    context.drawImage(image, 0, 0, dx, dy);
+    const displayWidth = canvas.getBoundingClientRect().width;
+    const pixelsPerMeter = scale * displayWidth / w;
+    if (grid.resolution * pixelsPerMeter >= 10) drawGridLines(scale, dx, dy);
+    context.restore();
+
+    if (snapshot?.scan_pose) {
+        const [x, y, angle] = snapshot.scan_pose;
+        const cos = Math.cos(angle), sin = Math.sin(angle);
+        context.fillStyle = "#087d91";
+        for (const [sx, sy] of snapshot.points) {
+            const [px, py] = screen(x + cos*sx - sin*sy, y + sin*sx + cos*sy);
+            context.fillRect(px - 1, py - 1, 2, 2);
+        }
+    }
+    if (snapshot?.pose) {
+        const [x, y, angle] = snapshot.pose;
+        context.save();
+        context.translate(...screen(x, y));
+        context.rotate(-angle);
+        drawFootprint(scale);
+        const arrowScale = Math.min(1, 0.15 * scale / 16);
+        context.scale(arrowScale, arrowScale);
+        context.fillStyle = "#df5b2a";
+        context.strokeStyle = "#fff";
+        context.lineWidth = 2;
+        context.beginPath();
+        context.moveTo(13, 0);
+        context.lineTo(-9, 8);
+        context.lineTo(-5, 0);
+        context.lineTo(-9, -8);
+        context.closePath();
+        context.fill();
+        context.stroke();
+        context.restore();
+    }
+    if (poseDraft) {
+        const [x, y, yaw] = poseDraft;
+        context.save();
+        context.translate(...screen(x, y));
+        context.rotate(-yaw);
+        context.strokeStyle = "#075576";
+        context.fillStyle = "#075576";
+        context.lineWidth = 2;
+        context.beginPath();
+        context.arc(0, 0, 4, 0, Math.PI * 2);
+        context.fill();
+        context.beginPath();
+        context.moveTo(0, 0);
+        context.lineTo(26, 0);
+        context.lineTo(19, -6);
+        context.moveTo(26, 0);
+        context.lineTo(19, 6);
+        context.stroke();
+        context.restore();
+    }
+    if (displayWidth > 0) updateScaleBar(pixelsPerMeter, displayWidth);
+}
+
+new ResizeObserver(render).observe(canvas);
+
+function gridDelayed() {
+    // Unchanged cells are omitted, even when SLAM is still publishing at rest.
+    if (snapshot.grid || snapshot.map_hz > 0 || !gridPose) {
+        gridPose = snapshot.pose;
+        waitingSince = null;
+    }
+    if (gridPose && snapshot.pose && waitingSince === null) {
+        const [x, y, yaw] = snapshot.pose;
+        const turn = yaw - gridPose[2];
+        if (Math.hypot(x - gridPose[0], y - gridPose[1]) >= grid.resolution ||
+            Math.abs(Math.atan2(Math.sin(turn), Math.cos(turn))) >= Math.PI / 36) {
+            waitingSince = performance.now();
+        }
+    }
+    return waitingSince !== null && performance.now() - waitingSince >= gridDelayMs;
+}
+
+async function refresh() {
+    if (inFlight) return;
+    inFlight = true;
+    try {
+        const revision = grid ? grid.revision : "";
+        const response = await fetch("/mapping.json?revision=" + encodeURIComponent(revision),
+            {signal: AbortSignal.timeout(1500)});
+        if (!response.ok) throw new Error(response.statusText);
+        const previousSession = session;
+        snapshot = await response.json();
+        session = snapshot.session;
+        if (previousSession?.generation !== session?.generation || session?.mode === "switching") {
+            grid = null;
+            view = null;
+            gridPose = null;
+            waitingSince = null;
+            resetDraft();
+        }
+        if (snapshot.grid) updateGrid(snapshot.grid);
+        if (!previousSession?.available && session?.available) {
+            reloadMaps().catch(error => { feedback.textContent = error.message; });
+        }
+        updateControls();
+        if (!grid) state.textContent = session?.mode === "switching" ? "等待新地图…" : "等待底图数据…";
+        else {
+            const status = [
+                "建图分辨率 " + (grid.resolution * 100).toFixed(0) + " cm / 格",
+                snapshot.scan_pose ? snapshot.points.length + " 个雷达点" : "等待有效扫描和 TF",
+            ];
+            if ((session?.mode ?? "mapping") === "mapping" && gridDelayed()) status.push("底图更新延迟");
+            if (!snapshot.pose && session?.mode !== "navigation") status.push("等待小车位姿");
+            state.textContent = status.join(" · ");
+        }
+    } catch {
+        snapshot = null;
+        session = null;
+        updateControls();
+        state.textContent = "实时连接已断开";
+    } finally {
+        inFlight = false;
+    }
+    render();
+}
+
+refresh();
+setInterval(refresh, 100);
+</script>
+</body>
+</html>
